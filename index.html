@@ -8,6 +8,7 @@
 // --- Wisp (libcurl.js) Configuration ---
 window.__gdWispServers = (function() {
   var defaults = [
+    "wss://7x0pkhvh21mi0001.nightwisp.me.cdn.cloudflare.net/wisp/",
     "wss://8080.testserver.vanilliaruntime.portal-network.com/wisp/",
     "wss://arsenic.smartfoloo.space/wisp/",
     "wss://anura.pro/",
@@ -25,6 +26,10 @@ window.__gdWispServers = (function() {
     }
     var s = localStorage.getItem("gdWispUrl");
     if (s && (s.includes("ruby.sh") || s.includes("mercurywork.shop/ruby") || s.includes("definitelyscience") || s.includes("terbiumon"))) {
+      localStorage.removeItem("gdWispUrl");
+      s = null;
+    }
+    if (s && defaults.indexOf(s) >= 0 && !s.includes("nightwisp")) {
       localStorage.removeItem("gdWispUrl");
       s = null;
     }
