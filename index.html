@@ -8,15 +8,12 @@
 // --- Wisp (libcurl.js) Configuration ---
 window.__gdWispServers = (function() {
   var defaults = [
-    "wss://7x0pkhvh21mi0001.nightwisp.me.cdn.cloudflare.net/wisp/",
     "wss://8080.testserver.vanilliaruntime.portal-network.com/wisp/",
     "wss://arsenic.smartfoloo.space/wisp/",
-    "wss://anura.pro/",
-    "wss://wisp.mercurywork.shop/",
     "wss://mages.io/wisp/",
-    "wss://wisp.metallic.eu.org/wisp/",
-    "wss://wisp.terbiumon.top/wisp/",
-    "wss://definitelyscience.com/wisp/"
+    "wss://definitelyscience.com/wisp/",
+    "wss://anura.pro/",
+    "wss://wisp.mercurywork.shop/"
   ];
   try {
     var q = new URLSearchParams(location.search).get("wisp");
@@ -25,11 +22,7 @@ window.__gdWispServers = (function() {
       return [q].concat(defaults.filter(function(x) { return x !== q; }));
     }
     var s = localStorage.getItem("gdWispUrl");
-    if (s && (s.includes("ruby.sh") || s.includes("mercurywork.shop/ruby") || s.includes("definitelyscience") || s.includes("terbiumon"))) {
-      localStorage.removeItem("gdWispUrl");
-      s = null;
-    }
-    if (s && defaults.indexOf(s) >= 0 && !s.includes("nightwisp")) {
+    if (s && (s.includes("ruby.sh") || s.includes("mercurywork.shop/ruby") || s.includes("nightwisp") || s.includes("metallic.eu.org") || s.includes("terbiumon"))) {
       localStorage.removeItem("gdWispUrl");
       s = null;
     }
@@ -41,6 +34,7 @@ window.__gdWispServers = (function() {
 })();
 
 window.__gdActiveWispIdx = 0;
+window.__gdPreferEdgeProxy = false;
 
 window.__gdProbeWorkingRelay = function() {
   if (window.__gdProbePromise) return window.__gdProbePromise;
@@ -174,8 +168,11 @@ window.__gdProxyTarget = function(u) {
     u.includes("robtopgames.com") ||
     u.includes("robtopgames.org") ||
     u.includes("audio.ngfiles.com") ||
+    u.includes("ngfiles.com") ||
+    u.includes("newgrounds.com") ||
     u.includes("geometrydashfiles.b-cdn.net") ||
-    u.includes("geometrydashcontent.b-cdn.net")
+    u.includes("geometrydashcontent.b-cdn.net") ||
+    u.includes("b-cdn.net")
   ) {
     return u;
   }
@@ -200,6 +197,18 @@ window.__gdSameOriginProxySupported = (function() {
   return null;
 })();
 window.__gdActiveTransport = "Testing...";
+
+window.__gdOnHttpStreamError = function(url, err) {
+  try {
+    if (window.__gdActiveTransport === "Wisp Tunnel") {
+      console.warn("[GD Network] Wisp stream failed for " + url + " (" + err + "); rotating relay and preferring Edge Proxy fallback");
+      if (typeof window.__gdSwitchWisp === "function") {
+        window.__gdSwitchWisp(window.__gdActiveWispIdx + 1);
+      }
+      window.__gdPreferEdgeProxy = true;
+    }
+  } catch (e) {}
+};
 
 window.__gdUpdateNetBadge = function() {
   var btn = document.getElementById("netBtn");
@@ -226,6 +235,7 @@ window.__gdTestConnection = async function(interactive) {
   var btn = document.getElementById("netBtn");
   if (interactive && typeof window.__gdSwitchWisp === "function" && window.__gdActiveTransport === "Failed") {
     window.__gdSwitchWisp(window.__gdActiveWispIdx + 1);
+    window.__gdPreferEdgeProxy = false;
   }
   var relayHost = "";
   try {
@@ -272,12 +282,13 @@ window.__gdTestConnection = async function(interactive) {
 (function() {
   var nativeFetch = window.fetch.bind(window);
 
-  function isRetryable(st) {
-    return st === 401 || st === 403 || st === 404 || st === 405 || st === 429 || st >= 500 || st === 0;
+  function isRetryableProxyStatus(st) {
+    return st === 401 || st === 403 || st === 405 || st === 429 || st >= 500 || st === 0;
   }
 
   function attemptLibcurlFetch(target, init, wispAttempt) {
     wispAttempt = wispAttempt || 0;
+    var maxWispAttempts = Math.min(3, window.__gdWispServers.length);
     return window.__gdInitLibcurl().then(function(curl) {
       if (!curl || !curl.ready) {
         throw new Error("libcurl not ready");
@@ -307,19 +318,38 @@ window.__gdTestConnection = async function(interactive) {
         curlOpts.headers["User-Agent"] = " ";
       }
 
-      return window.libcurl.fetch(target, curlOpts).then(function(res) {
-        if (isRetryable(res.status) && wispAttempt < window.__gdWispServers.length - 1) {
-          var failedRelay = window.__gdWispServers[window.__gdActiveWispIdx];
+      var usedIdx = window.__gdActiveWispIdx;
+      var timeoutId = null;
+      var fetchPromise = window.libcurl.fetch(target, curlOpts);
+      var timeoutPromise = new Promise(function(_, reject) {
+        timeoutId = setTimeout(function() {
+          reject(new Error("Wisp relay header timeout (5000ms)"));
+        }, 5000);
+      });
+
+      return Promise.race([fetchPromise, timeoutPromise]).then(function(res) {
+        if (timeoutId) clearTimeout(timeoutId);
+        if (isRetryableProxyStatus(res.status) && wispAttempt < maxWispAttempts - 1) {
+          var failedRelay = window.__gdWispServers[usedIdx];
           console.warn("[GD libcurl] Relay " + failedRelay + " returned status " + res.status + ", failing over to next relay...");
-          window.__gdSwitchWisp(window.__gdActiveWispIdx + 1);
+          if (res.body && res.body.cancel) res.body.cancel().catch(function() {});
+          if (usedIdx === window.__gdActiveWispIdx) {
+            window.__gdSwitchWisp(usedIdx + 1);
+          }
           return attemptLibcurlFetch(target, init, wispAttempt + 1);
         }
         return res;
       }).catch(function(err) {
-        if (wispAttempt < window.__gdWispServers.length - 1) {
-          var failedRelay = window.__gdWispServers[window.__gdActiveWispIdx];
-          console.warn("[GD libcurl] Relay " + failedRelay + " network error (" + err + "), failing over to next relay...");
-          window.__gdSwitchWisp(window.__gdActiveWispIdx + 1);
+        if (timeoutId) clearTimeout(timeoutId);
+        if (init && init.signal && init.signal.aborted) {
+          throw err;
+        }
+        if (wispAttempt < maxWispAttempts - 1) {
+          var failedRelay = window.__gdWispServers[usedIdx];
+          console.warn("[GD libcurl] Relay " + failedRelay + " error (" + err + "), failing over to next relay...");
+          if (usedIdx === window.__gdActiveWispIdx) {
+            window.__gdSwitchWisp(usedIdx + 1);
+          }
           return attemptLibcurlFetch(target, init, wispAttempt + 1);
         }
         throw err;
@@ -327,50 +357,12 @@ window.__gdTestConnection = async function(interactive) {
     });
   }
 
-  function attemptFetch(input, init, target, idx, allowLibcurl) {
-    // 1. Check if same-origin /__proxy is supported (e.g. server.py or Cloudflare Pages functions)
-    // Note: GitHub Pages (*.github.io) is pure static hosting and rejects POST with 405; skip same-origin on github.io.
-    if (window.__gdSameOriginProxySupported !== false && location.protocol.startsWith("http") && !location.hostname.endsWith("github.io")) {
-      var sameOriginUrl = location.origin + "/__proxy?url=" + encodeURIComponent(target);
-      return nativeFetch(sameOriginUrl, init).then(function(res) {
-        if (res.status === 404 || res.status === 405 || res.status === 501) {
-          window.__gdSameOriginProxySupported = false;
-          return attemptFetch(input, init, target, 0, allowLibcurl);
-        }
-        if (res.status === 200) {
-          window.__gdSameOriginProxySupported = true;
-          window.__gdActiveTransport = "Local Proxy";
-          window.__gdUpdateNetBadge();
-          return res;
-        }
-        if (isRetryable(res.status)) {
-          return attemptFetch(input, init, target, 0, allowLibcurl);
-        }
-        return res;
-      }).catch(function() {
-        window.__gdSameOriginProxySupported = false;
-        return attemptFetch(input, init, target, 0, allowLibcurl);
-      });
-    }
-
-    // 2. Try Wisp multiplexed tunneling
-    if (allowLibcurl) {
-      return attemptLibcurlFetch(target, init, 0).then(function(res) {
-        if (isRetryable(res.status)) {
-          console.warn("[GD libcurl] All Wisp relays returned retryable status " + res.status + ", failing over to HTTP proxy pool");
-          return attemptFetch(input, init, target, 0, false);
-        }
-        window.__gdActiveTransport = "Wisp Tunnel";
-        window.__gdUpdateNetBadge();
-        return res;
-      }).catch(function(err) {
-        console.warn("[GD libcurl] All Wisp relays failed (" + err + "), failing over to HTTP proxy pool");
-        return attemptFetch(input, init, target, 0, false);
-      });
-    }
-
-    // 3. Fallback to Cloudflare Worker proxy
+  function attemptEdgeProxy(input, init, target, idx, allowWispFallback) {
     if (idx >= window.__gdProxyBases.length) {
+      if (allowWispFallback) {
+        window.__gdPreferEdgeProxy = false;
+        return attemptFetch(input, init, target, 0, true, false);
+      }
       window.__gdActiveTransport = "Failed";
       window.__gdUpdateNetBadge();
       throw new Error("All Geometry Dash proxies failed");
@@ -379,17 +371,22 @@ window.__gdTestConnection = async function(interactive) {
     var base = window.__gdProxyBases[idx];
     var proxiedUrl = window.__gdProxyBuild(base, target);
     if (!proxiedUrl) {
-      return attemptFetch(input, init, target, idx + 1, false);
+      return attemptEdgeProxy(input, init, target, idx + 1, allowWispFallback);
     }
 
     return nativeFetch(proxiedUrl, init).then(function(res) {
-      if (isRetryable(res.status)) {
+      if (isRetryableProxyStatus(res.status)) {
         if (idx < window.__gdProxyBases.length - 1) {
           console.warn("[GD Proxy] " + base + " returned status " + res.status + ", failing over to " + window.__gdProxyBases[idx + 1]);
           if (res.body && res.body.cancel) res.body.cancel().catch(function() {});
-          return attemptFetch(input, init, target, idx + 1, false);
+          return attemptEdgeProxy(input, init, target, idx + 1, allowWispFallback);
         }
-        throw new Error("Proxy returned status " + res.status);
+        if (allowWispFallback) {
+          if (res.body && res.body.cancel) res.body.cancel().catch(function() {});
+          window.__gdPreferEdgeProxy = false;
+          return attemptFetch(input, init, target, 0, true, false);
+        }
+        return res;
       }
       if (res.status === 200) {
         window.__gdProxyBase = base;
@@ -401,10 +398,74 @@ window.__gdTestConnection = async function(interactive) {
     }, function(err) {
       if (idx < window.__gdProxyBases.length - 1) {
         console.warn("[GD Proxy] " + base + " network failure, failing over to " + window.__gdProxyBases[idx + 1]);
-        return attemptFetch(input, init, target, idx + 1, false);
+        return attemptEdgeProxy(input, init, target, idx + 1, allowWispFallback);
+      }
+      if (allowWispFallback) {
+        window.__gdPreferEdgeProxy = false;
+        return attemptFetch(input, init, target, 0, true, false);
       }
       throw err;
     });
+  }
+
+  function attemptFetch(input, init, target, idx, allowLibcurl, allowEdgeFallback) {
+    if (typeof allowEdgeFallback === "undefined") allowEdgeFallback = true;
+
+    // 1. Check if same-origin /__proxy is supported (e.g. server.py or Cloudflare Pages functions)
+    // Note: GitHub Pages (*.github.io) is pure static hosting and rejects POST with 405; skip same-origin on github.io.
+    if (window.__gdSameOriginProxySupported !== false && location.protocol.startsWith("http") && !location.hostname.endsWith("github.io")) {
+      var sameOriginUrl = location.origin + "/__proxy?url=" + encodeURIComponent(target);
+      return nativeFetch(sameOriginUrl, init).then(function(res) {
+        if (res.status === 404 || res.status === 405 || res.status === 501) {
+          window.__gdSameOriginProxySupported = false;
+          return attemptFetch(input, init, target, 0, allowLibcurl, allowEdgeFallback);
+        }
+        if (res.status === 200) {
+          window.__gdSameOriginProxySupported = true;
+          window.__gdActiveTransport = "Local Proxy";
+          window.__gdUpdateNetBadge();
+          return res;
+        }
+        if (isRetryableProxyStatus(res.status)) {
+          return attemptFetch(input, init, target, 0, allowLibcurl, allowEdgeFallback);
+        }
+        return res;
+      }).catch(function() {
+        window.__gdSameOriginProxySupported = false;
+        return attemptFetch(input, init, target, 0, allowLibcurl, allowEdgeFallback);
+      });
+    }
+
+    // 2. If Wisp previously dropped a stream mid-body, try Edge Proxy first (with Wisp fallback if blocked)
+    if (window.__gdPreferEdgeProxy && allowEdgeFallback) {
+      return attemptEdgeProxy(input, init, target, idx, allowLibcurl);
+    }
+
+    // 3. Try Wisp multiplexed tunneling
+    if (allowLibcurl) {
+      return attemptLibcurlFetch(target, init, 0).then(function(res) {
+        if (isRetryableProxyStatus(res.status) && allowEdgeFallback) {
+          console.warn("[GD libcurl] Wisp relays returned retryable status " + res.status + ", failing over to HTTP proxy pool");
+          if (res.body && res.body.cancel) res.body.cancel().catch(function() {});
+          return attemptEdgeProxy(input, init, target, 0, false);
+        }
+        window.__gdActiveTransport = "Wisp Tunnel";
+        window.__gdUpdateNetBadge();
+        return res;
+      }).catch(function(err) {
+        if (init && init.signal && init.signal.aborted) {
+          throw err;
+        }
+        if (allowEdgeFallback) {
+          console.warn("[GD libcurl] Wisp relays failed (" + err + "), failing over to HTTP proxy pool");
+          return attemptEdgeProxy(input, init, target, 0, false);
+        }
+        throw err;
+      });
+    }
+
+    // 4. Fallback to Cloudflare Worker proxy
+    return attemptEdgeProxy(input, init, target, idx, false);
   }
 
   window.fetch = function(input, init) {
@@ -413,7 +474,7 @@ window.__gdTestConnection = async function(interactive) {
     if (target === null) {
       return nativeFetch(input, init);
     }
-    return attemptFetch(input, init, target, 0, true);
+    return attemptFetch(input, init, target, 0, true, true);
   };
 
   var proto = XMLHttpRequest.prototype;
@@ -624,6 +685,8 @@ gap:12px;
 padding:8px 0 6px;
 font-size:12px;
 color:#aaa;
+user-select:none;
+-webkit-user-select:none;
 opacity:0;
 transform:translateY(120%);
 transition:transform .55s cubic-bezier(.2,.85,.25,1),opacity .45s;
@@ -1870,6 +1933,18 @@ return false;
 }
 
 window.__gdLastInputTime=Date.now();
+window.__gdHasHeldInput=function(){
+try{
+if(window.__gdButtonsDown) return true;
+if(window.Module&&Module.gdKeyState){
+var ks=Module.gdKeyState;
+for(var i=0;i<ks.length;i++){
+if(ks[i]) return true;
+}
+}
+}catch(e){}
+return false;
+};
 function gdRecordInputActivity(){
 window.__gdLastInputTime=Date.now();
 }
@@ -1892,20 +1967,21 @@ gdSaveTimer=setTimeout(function(){
 gdSaveTimer=null;
 var nowTime=Date.now();
 if(nowTime-gdLastSave<10000) return;
-// If the player pressed any jump/movement inputs SINCE this save was scheduled,
-// they are actively playing! Defer saving so active jumps are never frozen.
-if(window.__gdLastInputTime>gdSaveScheduledAt) return;
+// If the player pressed any jump/movement inputs SINCE this save was scheduled
+// or is currently holding a key/mouse button, defer saving so active holds never freeze.
+if(window.__gdLastInputTime>gdSaveScheduledAt||window.__gdHasHeldInput()) return;
 gdPerformSave(false);
 }, 2000);
 }
 
 // Background idle autosave check:
 // Runs every 15s, but only saves if:
-// 1. The player has been idle/inactive for at least 6 seconds
+// 1. The player has been idle/inactive for at least 6 seconds and has no held inputs
 // 2. At least 60 seconds have elapsed since the last save
 // This ensures active jumps and level runs are NEVER interrupted by sudden freezes.
 setInterval(function(){
 if(!window.__gdRuntimeReady) return;
+if(window.__gdHasHeldInput()) return;
 var now=Date.now();
 if(now-window.__gdLastInputTime<6000) return;
 if(now-gdLastSave<60000) return;
@@ -3570,6 +3646,7 @@ push(0x001c,1,0);
 window.__gdAckFocus=ackFocus;
 
 var gdButtonsDown=0;
+window.__gdButtonsDown=0;
 
 window.addEventListener(
 'mousedown',
@@ -3593,6 +3670,7 @@ e.button===2
 :1);
 
 gdButtonsDown|=(1<<e.button);
+window.__gdButtonsDown=gdButtonsDown;
 
 push(
 m,
@@ -3612,6 +3690,7 @@ if(!ready())
 return;
 
 gdButtonsDown&=~(1<<e.button);
+window.__gdButtonsDown=gdButtonsDown;
 
 var m=
 e.button===2
@@ -3637,30 +3716,25 @@ e.preventDefault();
 }
 );
 
-window.addEventListener(
-'blur',
-function(){
-
-if(!ready()||!gdButtonsDown)
+function releaseAllInputs(){
+if(!ready())
 return;
 
+if(gdButtonsDown){
 for(
 var b=0;
 b<3;
 b++
 ){
-
 if(
 gdButtonsDown&(1<<b)
 ){
-
 var m=
 b===2
 ?WM_RBUTTONUP
 :(b===1
 ?WM_MBUTTONUP
 :WM_LBUTTONUP);
-
 push(
 m,
 0,
@@ -3669,10 +3743,24 @@ m,
 );
 }
 }
-
 gdButtonsDown=0;
+window.__gdButtonsDown=0;
 }
-);
+
+if(Module.gdKeyState){
+for(var k=0;k<Module.gdKeyState.length;k++){
+if(Module.gdKeyState[k]){
+Module.gdKeyState[k]=0;
+push(0x101,k,-1073741823);
+}
+}
+}
+}
+
+window.addEventListener('blur', releaseAllInputs);
+document.addEventListener('visibilitychange', function(){
+if(document.hidden) releaseAllInputs();
+});
 
 window.addEventListener(
 'mousemove',
@@ -3817,27 +3905,60 @@ ArrowDown:1
 Module.gdKeyState=
 new Uint8Array(256);
 
+function isGameKeyBlockedTarget(e){
+var t=e&&e.target;
+if(!t) return false;
+if(t.tagName==='INPUT'||t.tagName==='TEXTAREA'||t.tagName==='SELECT') return true;
+var auth=document.getElementById('gdAuth');
+if(auth&&auth.classList.contains('on')&&auth.contains(t)) return true;
+return false;
+}
+
 function keyEvent(e,down){
 
 if(!ready())
 return;
 
-try{
-
-if(
-window.getSelection&&
-String(window.getSelection())!==''
-)
+if(isGameKeyBlockedTarget(e))
 return;
 
-}catch(err){}
+if(
+e.code==='Space'||
+e.code==='ArrowUp'||
+e.code==='ArrowDown'||
+e.code==='Escape'
+)
+e.preventDefault();
 
 var vk=
 VK[e.code]||
 e.keyCode||
 0;
 
+var keyIdx=vk&0xff;
+
+try{
+if(
+window.getSelection&&
+String(window.getSelection())!==''&&
+(down||!(vk&&Module.gdKeyState[keyIdx]))
+){
+var sel=window.getSelection();
+var con=document.getElementById('console');
+var inConsole=con&&sel&&sel.anchorNode&&con.contains(sel.anchorNode);
+if((e.ctrlKey||e.metaKey)||inConsole)
+return;
+}
+}catch(err){}
+
+var isRepeat=!!(down&&(e.repeat||(vk&&Module.gdKeyState[keyIdx])));
+
 if(down){
+window.__gdLastInputTime=Date.now();
+if(isRepeat&&e.code!=='Backspace'&&e.code!=='Delete'){
+if(vk) Module.gdKeyState[keyIdx]=1;
+return;
+}
 
 var ch=0;
 
@@ -3859,6 +3980,9 @@ var clp=
 if(EXT[e.code])
 clp|=0x1000000;
 
+if(isRepeat)
+clp|=0x40000000;
+
 push(
 0x0102,
 ch,
@@ -3870,7 +3994,10 @@ clp
 if(!vk)
 return;
 
-Module.gdKeyState[vk&0xff]=
+if(!down&&!Module.gdKeyState[keyIdx])
+return;
+
+Module.gdKeyState[keyIdx]=
 down?1:0;
 
 var scan=
@@ -3883,6 +4010,9 @@ var lp=
 if(EXT[e.code])
 lp|=0x1000000;
 
+if(isRepeat)
+lp|=0x40000000;
+
 if(!down)
 lp|=-1073741824;
 
@@ -3891,33 +4021,40 @@ down?0x100:0x101,
 vk,
 lp
 );
+}
 
-if(
-e.code==='Space'||
-e.code==='ArrowUp'||
-e.code==='ArrowDown'||
-e.code==='Escape'
-)
-e.preventDefault();
+var midbarEl=document.getElementById('midbar');
+if(midbarEl){
+midbarEl.addEventListener('click',function(e){
+var btn=e.target&&e.target.closest&&e.target.closest('button');
+if(btn){
+try{btn.blur();}catch(err){}
+if(ready()&&el){
+try{el.focus({preventScroll:true});}catch(err){try{el.focus();}catch(e2){}}
+}
+}
+},true);
 }
 
 window.addEventListener(
 'keydown',
 function(e){
-if(e.code==='Escape'&&e.shiftKey&&window.__gdIsFullscreen&&window.__gdIsFullscreen()){
+if(!isGameKeyBlockedTarget(e)&&e.code==='Escape'&&e.shiftKey&&window.__gdIsFullscreen&&window.__gdIsFullscreen()){
 if(window.__gdExitFullscreen)window.__gdExitFullscreen();
 e.preventDefault();
 return;
 }
 keyEvent(e,true);
-}
+},
+true
 );
 
 window.addEventListener(
 'keyup',
 function(e){
 keyEvent(e,false);
-}
+},
+true
 );
 
 })();

@@ -42504,18 +42504,46 @@ function gd_js_audio(op, a, b, f, s) {
           this.master.connect(this.ctx.destination);
           if (!Module.__gdNoLog) console.log("[audio-js] context created state=" + this.ctx.state);
           var self = this;
-          if (typeof document !== "undefined") {
+          var rearmUnlock = function() {
+            if (typeof document === "undefined" || self.__unlockArmed) return;
+            self.__unlockArmed = true;
             var unlock = function() {
+              if (!self.ctx) return;
+              if (self.ctx.state === "running") {
+                self.__unlockArmed = false;
+                document.removeEventListener("pointerdown", unlock, true);
+                document.removeEventListener("mousedown", unlock, true);
+                document.removeEventListener("touchstart", unlock, true);
+                document.removeEventListener("keydown", unlock, true);
+                return;
+              }
               try {
-                self.ctx.resume();
+                var pr = self.ctx.resume();
+                if (pr && typeof pr.then === "function") {
+                  pr.then(function() {
+                    if (self.ctx && self.ctx.state === "running") {
+                      if (!Module.__gdNoLog) console.log("[audio-js] unlock -> state=" + self.ctx.state);
+                      self.__unlockArmed = false;
+                      document.removeEventListener("pointerdown", unlock, true);
+                      document.removeEventListener("mousedown", unlock, true);
+                      document.removeEventListener("touchstart", unlock, true);
+                      document.removeEventListener("keydown", unlock, true);
+                    }
+                  }).catch(function() {});
+                }
               } catch (e) {}
-              if (!Module.__gdNoLog) console.log("[audio-js] unlock -> state=" + self.ctx.state);
-              document.removeEventListener("pointerdown", unlock);
-              document.removeEventListener("keydown", unlock);
             };
-            document.addEventListener("pointerdown", unlock);
-            document.addEventListener("keydown", unlock);
-          }
+            document.addEventListener("pointerdown", unlock, true);
+            document.addEventListener("mousedown", unlock, true);
+            document.addEventListener("touchstart", unlock, true);
+            document.addEventListener("keydown", unlock, true);
+          };
+          rearmUnlock();
+          try {
+            this.ctx.onstatechange = function() {
+              if (self.ctx && self.ctx.state !== "running") rearmUnlock();
+            };
+          } catch (e) {}
         } catch (e) {
           this.ctx = null;
           return null;
@@ -42547,12 +42575,13 @@ function gd_js_audio(op, a, b, f, s) {
         var self = this;
         var ctx = this.ensure();
         var id = this.next++;
+        var p = String(path || "");
         var s = {
           id,
           buf: null,
           len: 0,
           state: 0,
-          path
+          path: p
         };
         this.sounds[id] = s;
         if (!ctx) {
@@ -42560,7 +42589,7 @@ function gd_js_audio(op, a, b, f, s) {
           return id;
         }
         var data = null;
-        var cands = this.candidates(path);
+        var cands = this.candidates(p);
         for (var i = 0; i < cands.length && !data; i++) {
           try {
             data = Module.FS.readFile(cands[i]);
@@ -42569,7 +42598,7 @@ function gd_js_audio(op, a, b, f, s) {
           }
         }
         if (!data) {
-          var url = /^https?:/ ? "/__proxy?url=" + encodeURIComponent(p) : encodeURI(cands[0]);
+          var url = /^https?:/i.test(p) ? "/__proxy?url=" + encodeURIComponent(p) : encodeURI(cands[0]);
           try {
             var xhr = new XMLHttpRequest;
             xhr.open("GET", url, false);
@@ -42646,13 +42675,16 @@ function gd_js_audio(op, a, b, f, s) {
         var self = this;
         var start = function() {
           if (!s.buf || ch.src || ch.ended || ch.paused || ch.pausedByGroup) return;
+          if (ctx.state === "suspended") {
+            try { ctx.resume(); } catch (e) {}
+          }
           var src = ctx.createBufferSource();
           src.buffer = s.buf;
           src.loop = !!ch.loop;
           src.playbackRate.value = ch.pitch;
           src.connect(ch.gain);
           var off = ch.base / 1e3;
-          if (off >= s.buf.duration) off = 0;
+          if (!isFinite(off) || off < 0 || off >= s.buf.duration) off = 0;
           try {
             src.start(ctx.currentTime + .02, off);
           } catch (e) {
@@ -42750,7 +42782,7 @@ function gd_js_audio(op, a, b, f, s) {
     var ctx = A.ensure();
     switch (op) {
      case 1:
-      return A.soundNew(s, a);
+      return A.soundNew(typeof s === "number" ? UTF8ToString(s) : s, a);
 
      case 2:
       {
@@ -42840,7 +42872,7 @@ function gd_js_audio(op, a, b, f, s) {
         var c = A.channels[a];
         if (!c) return 0;
         var want = (f !== 0);
-        if (want === (c.paused || c.pausedByGroup)) return 0;
+        if (want === c.paused) return 0;
         if (want) {
           A.pauseCh(c, false);
           if (!Module.__gdNoLog) console.log("[audio-js] pause ch=" + a + " at " + c.pausedAt);
@@ -42862,7 +42894,7 @@ function gd_js_audio(op, a, b, f, s) {
         var c = A.channels[a];
         if (c) {
           c.vol = f;
-          if (c.gain && !c.paused) c.gain.gain.value = f;
+          if (c.gain && !c.paused && !c.pausedByGroup) c.gain.gain.value = f;
           if (!Module.__gdNoLog) console.log("[audio-js] chvol ch=" + a + " -> " + f);
         }
         return 0;
@@ -43179,7 +43211,9 @@ function gd_http_start(proxy, body, bodylen, is_post) {
     received: 0,
     total: 0,
     hdr: 0,
-    chunks: null
+    chunks: null,
+    contentEncoding: "",
+    contentType: ""
   };
   var chunks = [];
   g.chunks = chunks;
@@ -43189,7 +43223,8 @@ function gd_http_start(proxy, body, bodylen, is_post) {
   Module.gdHttpById[id] = g;
   var live = 0;
   for (var k in Module.gdHttpById) live++;
-  console.log("[http] start id=" + id + " live=" + live + " " + (is_post ? "POST " : "GET ") + UTF8ToString(proxy));
+  var proxyUrl = UTF8ToString(proxy);
+  console.log("[http] start id=" + id + " live=" + live + " " + (is_post ? "POST " : "GET ") + proxyUrl);
   var opts = {
     method: is_post ? "POST" : "GET",
     redirect: "follow"
@@ -43206,13 +43241,19 @@ function gd_http_start(proxy, body, bodylen, is_post) {
       "Content-Type": "application/x-www-form-urlencoded"
     };
   }
-  fetch(UTF8ToString(proxy), opts).then(function(r) {
+  var isAudioReq = !is_post && /(\.mp3|\.ogg|\.wav|audio\.ngfiles\.com|\/songs\/)/i.test(proxyUrl);
+  fetch(proxyUrl, opts).then(function(r) {
     var hs = "";
     r.headers.forEach(function(v, k) {
       hs += k + ": " + v + "\r\n";
     });
     g.status = r.status;
     g.headers = hs;
+    g.contentEncoding = (r.headers.get("content-encoding") || "").trim();
+    g.contentType = (r.headers.get("content-type") || "").toLowerCase();
+    if (isAudioReq && r.status === 200 && g.contentType.indexOf("text/html") !== -1) {
+      throw new Error("Unexpected HTML response for audio request");
+    }
     g.hdr = 1;
     var cl = r.headers.get("content-length");
     g.total = cl ? parseInt(cl, 10) || 0 : 0;
@@ -43234,6 +43275,9 @@ function gd_http_start(proxy, body, bodylen, is_post) {
     }
     return pump();
   }).then(function() {
+    if (!g.contentEncoding && g.total > 0 && g.received < g.total) {
+      throw new Error("Incomplete response: " + g.received + "/" + g.total + " bytes");
+    }
     var off = 0, i;
     g.body = new Uint8Array(g.received);
     for (i = 0; i < chunks.length; ++i) {
@@ -43243,9 +43287,13 @@ function gd_http_start(proxy, body, bodylen, is_post) {
     g.done = 1;
     console.log("[http] done id=" + id + " status=" + g.status + " bytes=" + g.body.length);
   }).catch(function(e) {
+    g.status = 0;
     g.err = String(e);
     g.done = 1;
     console.log("[http] fail id=" + id + " " + g.err);
+    if (typeof window !== "undefined" && typeof window.__gdOnHttpStreamError === "function") {
+      try { window.__gdOnHttpStreamError(proxyUrl, g.err); } catch (_) {}
+    }
   });
   return id;
 }

@@ -797,10 +797,18 @@ Several C libraries are used, and their licenses are listed below:
         headers_callback(stream);
       }
 
-      try {
-        stream_controller.close();
+      if (error !== 0 && headers_received) {
+        try {
+          stream_controller.error(new TypeError("libcurl stream error " + error));
+        }
+        catch {}
       }
-      catch {}
+      else {
+        try {
+          stream_controller.close();
+        }
+        catch {}
+      }
       end_callback(error);
     }
 
