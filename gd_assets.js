@@ -265,8 +265,158 @@
     } finally { release(); }
   }
 
+  function isUnlockAllActive() {
+    try {
+      return typeof localStorage !== 'undefined' && localStorage.getItem('gdUnlockAllActive') === '1';
+    } catch (e) {
+      return false;
+    }
+  }
+
+  // Patches GameManager::isIconUnlocked, GameManager::isColorUnlocked, and
+  // GameStatsManager::isItemUnlocked in-place in the lifted GD 2.209 WASM binary
+  // so every icon, vehicle, trail, ship fire, death effect, and color stays unlocked
+  // regardless of boot-time stat/achievement revalidation.
+  function patchWasmUnlockAll(bytes) {
+    function uleb(b, pos) {
+      var v = 0, s = 0, byte;
+      for (;;) {
+        byte = b[pos++];
+        v |= (byte & 0x7f) << s;
+        if (!(byte & 0x80)) return [v, pos];
+        s += 7;
+      }
+    }
+    function sleb(b, pos) {
+      var v = 0, s = 0, byte;
+      for (;;) {
+        byte = b[pos++];
+        v |= (byte & 0x7f) << s;
+        s += 7;
+        if (!(byte & 0x80)) {
+          if (byte & 0x40) v -= (1 << s);
+          return [v, pos];
+        }
+      }
+    }
+
+    var p = 8;
+    var secs = {};
+    while (p < bytes.length) {
+      var sid = bytes[p++];
+      var r = uleb(bytes, p);
+      secs[sid] = [r[1], r[0]];
+      p = r[1] + r[0];
+    }
+    if (!secs[2] || !secs[9] || !secs[10] || !secs[11]) return 0;
+
+    var numImportFuncs = 0;
+    var r2 = uleb(bytes, secs[2][0]);
+    var icnt = r2[0], q = r2[1];
+    for (var i = 0; i < icnt; i++) {
+      var n1 = uleb(bytes, q); q = n1[1] + n1[0];
+      var n2 = uleb(bytes, q); q = n2[1] + n2[0];
+      var kind = bytes[q++];
+      if (kind === 0) {
+        q = uleb(bytes, q)[1];
+        numImportFuncs++;
+      } else if (kind === 1) {
+        q++;
+        var fl1 = uleb(bytes, q);
+        q = uleb(bytes, fl1[1])[1];
+        if (fl1[0] & 1) q = uleb(bytes, q)[1];
+      } else if (kind === 2) {
+        var fl2 = uleb(bytes, q);
+        q = uleb(bytes, fl2[1])[1];
+        if (fl2[0] & 1) q = uleb(bytes, q)[1];
+      } else if (kind === 3) {
+        q += 2;
+      }
+    }
+
+    var elem = [0];
+    q = secs[9][0];
+    q = uleb(bytes, q)[1];
+    q++;
+    if (bytes[q] === 0x41) q = sleb(bytes, q + 1)[1];
+    q++;
+    var ec = uleb(bytes, q);
+    var ecnt = ec[0]; q = ec[1];
+    for (var j = 0; j < ecnt; j++) {
+      var fx = uleb(bytes, q);
+      elem.push(fx[0]);
+      q = fx[1];
+    }
+
+    q = secs[11][0];
+    q = uleb(bytes, q)[1];
+    q++;
+    if (bytes[q] === 0x41) q = sleb(bytes, q + 1)[1];
+    q++;
+    var segInfo = uleb(bytes, q);
+    var seg0Len = segInfo[0], seg0Start = segInfo[1];
+    var dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+
+    var t1Start = -1;
+    for (var off = seg0Start; off + 32 <= seg0Start + seg0Len; off += 8) {
+      if (dv.getUint32(off, true) === 0x401000 && dv.getUint32(off + 4, true) === 0 &&
+          dv.getUint32(off + 8, true) === 1 && dv.getUint32(off + 12, true) === 0 &&
+          dv.getUint32(off + 16, true) === 0x401020 && dv.getUint32(off + 24, true) === 2) {
+        t1Start = off;
+        break;
+      }
+    }
+    if (t1Start < 0) return 0;
+
+    var STUB_VA = 0x43fcd0;
+    var TARGET_VAS = [0x6773d0, 0x6777a0, 0x6e9470];
+    var resolved = {};
+    for (var mOff = t1Start; mOff + 16 <= seg0Start + seg0Len; mOff += 16) {
+      var hi = dv.getUint32(mOff + 4, true);
+      var va = dv.getUint32(mOff, true);
+      if (hi !== 0 || va < 0x401000) break;
+      if (va === STUB_VA || va === TARGET_VAS[0] || va === TARGET_VAS[1] || va === TARGET_VAS[2]) {
+        resolved[va] = elem[dv.getUint32(mOff + 8, true)];
+      }
+      if (va > 0x6e9470) break;
+    }
+
+    var bHdr = uleb(bytes, secs[10][0]);
+    var nbodies = bHdr[0];
+    q = bHdr[1];
+    var bodyOffsets = new Array(nbodies);
+    for (var k = 0; k < nbodies; k++) {
+      var br = uleb(bytes, q);
+      bodyOffsets[k] = [br[1], br[0]];
+      q = br[1] + br[0];
+    }
+
+    var stubFn = resolved[STUB_VA];
+    if (!stubFn) return 0;
+    var stubPair = bodyOffsets[stubFn - numImportFuncs];
+    if (!stubPair || stubPair[1] > 128) return 0;
+    var stubBody = bytes.slice(stubPair[0], stubPair[0] + stubPair[1]);
+    if (stubBody[stubBody.length - 1] !== 0x0b) return 0;
+
+    var patched = 0;
+    for (var t = 0; t < TARGET_VAS.length; t++) {
+      var fn = resolved[TARGET_VAS[t]];
+      if (!fn) continue;
+      var pair = bodyOffsets[fn - numImportFuncs];
+      if (!pair || pair[1] < stubBody.length + 1) continue;
+      var boff = pair[0], bsz = pair[1];
+      bytes.set(stubBody.subarray(0, stubBody.length - 1), boff);
+      bytes[boff + stubBody.length - 1] = 0x0f;
+      bytes.fill(0x01, boff + stubBody.length, boff + bsz - 1);
+      bytes[boff + bsz - 1] = 0x0b;
+      patched++;
+    }
+    return patched;
+  }
+
   async function wasm(imports, success) {
     var m = await manifest();
+    var unlockAll = isUnlockAllActive();
     var result = await retry(async function (attempt) {
       await acquire();
       try {
@@ -276,9 +426,22 @@
           loaded += n;
           report('wasm', loaded, m.wasm.size);
         });
-        var out = await WebAssembly.instantiateStreaming(new Response(stream, {
+        var resp = new Response(stream, {
           headers: { 'Content-Type': 'application/wasm' }
-        }), imports);
+        });
+        var out;
+        if (unlockAll) {
+          var buf = await resp.arrayBuffer();
+          var bytes = new Uint8Array(buf);
+          try {
+            patchWasmUnlockAll(bytes);
+          } catch (e) {
+            console.warn('[gd] unlock-all WASM patch skipped:', e);
+          }
+          out = await WebAssembly.instantiate(bytes, imports);
+        } else {
+          out = await WebAssembly.instantiateStreaming(resp, imports);
+        }
         return out;
       } finally {
         release();

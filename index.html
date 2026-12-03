@@ -2407,6 +2407,12 @@ finish();
 }
 }
 
+keys.sort(function(a,b){
+var sa=String(a), sb=String(b);
+var aa=/^AppData\//i.test(sa)?1:0, ab=/^AppData\//i.test(sb)?1:0;
+return aa-ab || (sa<sb?-1:sa>sb?1:0);
+});
+
 keys.forEach(function(k){
 
 var g=store.get(k);
@@ -2893,6 +2899,25 @@ localStorage.setItem('gdwasm_save_AppData/'+clean,b64);
 }catch(e){}
 var ret=orig.apply(this,arguments);
 try{
+if(bytes&&bytes.byteLength>0&&typeof indexedDB!=='undefined'){
+var cleanIdb=String(nm).replace(/^AppData\//i,'').replace(/^\/+/,'');
+if(cleanIdb==='CCGameManager.dat'||cleanIdb==='CCLocalLevels.dat'){
+var reqIdb=indexedDB.open('gdwasm_saves',1);
+reqIdb.onsuccess=function(){
+try{
+var dbi=reqIdb.result;
+var txi=dbi.transaction('files','readwrite');
+var sti=txi.objectStore('files');
+sti.put(bytes,'AppData/'+cleanIdb);
+sti.put(bytes,cleanIdb);
+txi.oncomplete=function(){try{dbi.close();}catch(e){}};
+txi.onabort=function(){try{dbi.close();}catch(e){}};
+}catch(e){}
+};
+}
+}
+}catch(e){}
+try{
 if(typeof window.__gdOnSavePersisted==='function'){
 window.__gdOnSavePersisted(nm,bytes);
 }
@@ -3359,10 +3384,14 @@ window.__gdTestConnection(false);
       var gja3  = (/<k>GJA_003<\/k><i>([^<]*)<\/i>/.exec(xml)||[])[1] || '';
       var gja5  = (/<k>GJA_005<\/k><s>([^<]*)<\/s>/.exec(xml)||[])[1] || '';
 
+      function xmlInt(tag, def){
+        var m = new RegExp('<k>' + tag + '<\\/k><i>([^<]*)<\\/i>').exec(xml);
+        return (m && m[1]) ? m[1] : def;
+      }
       var res = '<?xml version="1.0"?><plist version="1.0" gjver="2.0"><dict><k>bgVolume</k><r>1</r><k>sfxVolume</k><r>1</r><k>playerUDID</k><s>' + pUdid + '</s><k>playerName</k><s>' + pName + '</s>';
       if(pUid) res += '<k>playerUserID</k><i>' + pUid + '</i>';
       if(gja1) res += '<k>GJA_001</k><s>' + gja1 + '</s><k>GJA_002</k><s>' + gja2 + '</s><k>GJA_003</k><i>' + gja3 + '</i><k>GJA_005</k><s>' + gja5 + '</s>';
-      res += '<k>playerFrame</k><i>1</i><k>playerShip</k><i>1</i><k>playerBall</k><i>1</i><k>playerBird</k><i>1</i><k>playerDart</k><i>1</i><k>playerRobot</k><i>1</i><k>playerSpider</k><i>1</i><k>playerStreak</k><i>1</i><k>playerDeathEffect</k><i>1</i><k>playerColor</k><i>0</i><k>playerColor2</k><i>3</i><k>playerGlow</k><i>1</i>';
+      res += '<k>playerFrame</k><i>' + xmlInt('playerFrame','1') + '</i><k>playerShip</k><i>' + xmlInt('playerShip','1') + '</i><k>playerBall</k><i>' + xmlInt('playerBall','1') + '</i><k>playerBird</k><i>' + xmlInt('playerBird','1') + '</i><k>playerDart</k><i>' + xmlInt('playerDart','1') + '</i><k>playerRobot</k><i>' + xmlInt('playerRobot','1') + '</i><k>playerSpider</k><i>' + xmlInt('playerSpider','1') + '</i><k>playerSwing</k><i>' + xmlInt('playerSwing','1') + '</i><k>playerJetpack</k><i>' + xmlInt('playerJetpack','1') + '</i><k>playerStreak</k><i>' + xmlInt('playerStreak','1') + '</i><k>playerShipFire</k><i>' + xmlInt('playerShipFire','1') + '</i><k>playerDeathEffect</k><i>' + xmlInt('playerDeathEffect','1') + '</i><k>playerColor</k><i>' + xmlInt('playerColor','0') + '</i><k>playerColor2</k><i>' + xmlInt('playerColor2','3') + '</i><k>playerColor3</k><i>' + xmlInt('playerColor3','0') + '</i><k>playerGlow</k><i>' + xmlInt('playerGlow','1') + '</i>';
 
       // 1. valueKeeper (All icons & colors up to GD 2.2 max)
       res += '<k>valueKeeper</k><d>';
@@ -3487,9 +3516,10 @@ window.__gdTestConnection(false);
 
       res += '</dict></plist>';
 
-      // Pack and put save
+      // Pack and put save, and activate runtime WASM unlock patch for GD 2.209
       var packed = await pack(res);
       await putSave(packed);
+      try{ localStorage.setItem('gdUnlockAllActive', '1'); }catch(e){}
       window.__gdPreventSave = true;
 
       showSaveToast('Unlocked all icons, colors, and levels! Reloading...');
@@ -3517,6 +3547,7 @@ window.__gdTestConnection(false);
 
       // 1. Remove from localStorage
       try{
+        localStorage.removeItem('gdUnlockAllActive');
         localStorage.removeItem('gdwasm_save_CCGameManager.dat');
         localStorage.removeItem('gdwasm_save_CCLocalLevels.dat');
         localStorage.removeItem('gdwasm_save_AppData/CCGameManager.dat');
