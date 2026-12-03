@@ -1326,7 +1326,7 @@ onerror="this.parentElement.textContent='LOADING…';this.remove()">
 
 </div>
 
-<script src="gd_assets.js?v=9274beaaad27e3fbd46ebce7"></script>
+<script src="gd_assets.js?v=9274beaaad27e3fbd46ebce7-mem1"></script>
 <script>
 
 var consoleEl=document.getElementById('console');
@@ -2936,6 +2936,144 @@ code=injectAfterFunction(code,[
 ],persistWrapper,'persist-backup').code;
 }catch(e){
 console.warn('[persist-backup] patch error:',e);
+}
+
+try{
+var chunkedPackageWrapper='('+function(){
+var origLoadPackage=loadPackage;
+loadPackage=function(metadata){
+var remoteName=Module["locateFile"]?Module["locateFile"]("gd_web.data",""):"gd_web.data";
+var remoteSize=metadata["remote_package_size"];
+if(!window.GDAssets||typeof GDAssets.loadDataChunks!=='function'||
+   (Module["getPreloadedPackage"]&&Module["getPreloadedPackage"](remoteName,remoteSize))){
+return origLoadPackage(metadata);
+}
+var started=false;
+function runWithFS(Module){
+if(started) return;
+started=true;
+var depId="datafile_out/lift_hotfix/build/gd_web.data";
+Module["addRunDependency"](depId);
+Module["preloadResults"]=Module["preloadResults"]||{};
+Module["preloadResults"]["out/lift_hotfix/build/gd_web.data"]={fromCache:false};
+
+var createdDirs=Object.create(null);
+createdDirs["/"]=true;
+function ensureDir(filePath){
+var slash=filePath.lastIndexOf("/");
+if(slash<=0) return;
+var dir=filePath.slice(0,slash);
+if(createdDirs[dir]) return;
+var parts=dir.split("/");
+var cur="";
+for(var i=1;i<parts.length;i++){
+var next=cur+"/"+parts[i];
+if(!createdDirs[next]){
+try{Module["FS_createPath"](cur||"/",parts[i],true,true);}catch(e){}
+createdDirs[next]=true;
+}
+cur=next;
+}
+}
+
+var files=metadata["files"]||[];
+var fileIdx=0;
+var pendingFile=null;
+var pendingBuf=null;
+var pendingWritten=0;
+
+function onChunk(chunkBytes,chunkOffset){
+var chunkLen=chunkBytes.length;
+var chunkEnd=chunkOffset+chunkLen;
+var keepChunkWhole=true;
+
+if(pendingFile!==null){
+keepChunkWhole=false;
+var need=(pendingFile.end-pendingFile.start)-pendingWritten;
+var take=Math.min(need,chunkLen);
+pendingBuf.set(chunkBytes.subarray(0,take),pendingWritten);
+pendingWritten+=take;
+if(pendingWritten===pendingBuf.length){
+ensureDir(pendingFile.filename);
+Module["FS_createDataFile"](pendingFile.filename,null,pendingBuf,true,true,true);
+pendingFile=null;
+pendingBuf=null;
+pendingWritten=0;
+}
+}
+
+var completeFiles=[];
+var crossFile=null;
+while(fileIdx<files.length){
+var f=files[fileIdx];
+if(f.start>chunkEnd||(f.start===chunkEnd&&f.end>f.start)) break;
+if(f.end<=chunkEnd){
+completeFiles.push(f);
+fileIdx++;
+}else{
+crossFile=f;
+fileIdx++;
+break;
+}
+}
+
+if(crossFile!==null) keepChunkWhole=false;
+
+if(completeFiles.length){
+var viewBase=chunkOffset;
+var backing=chunkBytes;
+if(!keepChunkWhole){
+var sliceStart=completeFiles[0].start-chunkOffset;
+var sliceEnd=completeFiles[completeFiles.length-1].end-chunkOffset;
+backing=chunkBytes.slice(sliceStart,sliceEnd);
+viewBase=completeFiles[0].start;
+}
+for(var i=0;i<completeFiles.length;i++){
+var cf=completeFiles[i];
+ensureDir(cf.filename);
+Module["FS_createDataFile"](
+cf.filename,
+null,
+backing.subarray(cf.start-viewBase,cf.end-viewBase),
+true,true,true
+);
+}
+}
+
+if(crossFile!==null){
+var totalLen=crossFile.end-crossFile.start;
+var avail=chunkEnd-crossFile.start;
+pendingBuf=new Uint8Array(totalLen);
+pendingBuf.set(chunkBytes.subarray(chunkLen-avail,chunkLen),0);
+pendingFile=crossFile;
+pendingWritten=avail;
+}
+}
+
+GDAssets.loadDataChunks(remoteName,remoteSize,onChunk)
+.then(function(){
+if(pendingFile!==null||fileIdx!==files.length){
+throw new Error('Incomplete package data ('+fileIdx+'/'+files.length+')');
+}
+Module["removeRunDependency"](depId);
+})
+.catch(function(e){
+GDAssets.fail(e);
+});
+}
+if(Module["calledRun"]){
+runWithFS(Module);
+}else{
+(Module["preRun"]=Module["preRun"]||[]).push(runWithFS);
+}
+};
+}.toString()+')();';
+
+code=injectAfterFunction(code,[
+'async function loadPackage(metadata)'
+],chunkedPackageWrapper,'chunked-data').code;
+}catch(e){
+console.warn('[chunked-data] patch error:',e);
 }
 
 var s=document.createElement(

@@ -116,7 +116,7 @@
     }
   }
 
-  async function fetchCompressedBytes(entry, signal, attempt) {
+  async function openCompressedStream(entry, signal, attempt) {
     var cache = await assetCache();
     var r = null;
 
@@ -124,6 +124,7 @@
       try { r = await cache.match(entry.url); } catch (e) { }
     }
 
+    var cachePut = null;
     if (!r) {
       r = await fetch(entry.url, {
         cache: attempt ? 'reload' : 'force-cache',
@@ -134,19 +135,69 @@
       if (!r.body) throw new Error('This browser cannot stream game assets.');
 
       if (cache) {
-        var put = cache.put(entry.url, r.clone());
-        if (put && put.catch) put.catch(function () { });
+        // Defer awaiting until the stream finishes so cloned tees never pile up in RAM.
+        cachePut = cache.put(entry.url, r.clone()).catch(function () { });
       }
     }
 
-    return await readAllBytes(r.body, stallMs);
+    return { body: r.body, cachePut: cachePut };
   }
 
-  async function compressedResponse(entry, signal, attempt) {
-    var bytes = await fetchCompressedBytes(entry, signal, attempt);
-    var source = new Response(bytes).body;
-    var body = source.pipeThrough(new DecompressionStream('gzip'));
-    return new Response(body, { headers: { 'Content-Type': 'application/wasm' } });
+  async function openGzipStream(entry, signal, attempt) {
+    var opened = await openCompressedStream(entry, signal, attempt);
+    var guarded = watchdogStream(opened.body, stallMs);
+    var body = guarded.pipeThrough(new DecompressionStream('gzip'));
+    return { body: body, cachePut: opened.cachePut };
+  }
+
+  function concatPartsStream(parts, signal, attempt) {
+    var partIdx = 0;
+    var reader = null;
+    var cachePut = null;
+    return new ReadableStream({
+      async pull(ctrl) {
+        for (;;) {
+          if (!reader) {
+            if (partIdx >= parts.length) {
+              ctrl.close();
+              return;
+            }
+            var opened = await openCompressedStream(parts[partIdx], signal, attempt);
+            cachePut = opened.cachePut;
+            reader = opened.body.getReader();
+          }
+          var next;
+          try {
+            next = await readChunk(reader, stallMs);
+          } catch (e) {
+            try { await reader.cancel(e); } catch (_) { }
+            reader = null;
+            cachePut = null;
+            ctrl.error(e);
+            return;
+          }
+          if (!next.done) {
+            ctrl.enqueue(next.value);
+            return;
+          }
+          try { reader.releaseLock(); } catch (_) { }
+          reader = null;
+          if (cachePut) {
+            await cachePut;
+            cachePut = null;
+          }
+          partIdx++;
+        }
+      },
+      cancel: function (reason) {
+        if (reader) {
+          var r = reader;
+          reader = null;
+          cachePut = null;
+          try { return r.cancel(reason); } catch (_) { }
+        }
+      }
+    });
   }
 
   async function wasmResponse(m, signal, attempt) {
@@ -159,30 +210,10 @@
       return fallback;
     }
 
-    // New manifest format: wasm.parts is an ordered list of gzip file pieces.
-    // Concatenate the compressed bytes first, then decompress the complete gzip.
-    if (m.wasm.parts && m.wasm.parts.length) {
-      var all = [];
-      var total = 0;
-      for (var i = 0; i < m.wasm.parts.length; i++) {
-        var part = m.wasm.parts[i];
-        var bytes = await fetchCompressedBytes(part, signal, attempt);
-        all.push(bytes);
-        total += bytes.length;
-        report('wasm', total, m.wasm.compressedSize || total);
-      }
-      var joined = new Uint8Array(total);
-      var offset = 0;
-      for (var j = 0; j < all.length; j++) {
-        joined.set(all[j], offset);
-        offset += all[j].length;
-      }
-      var body = new Response(joined).body.pipeThrough(new DecompressionStream('gzip'));
-      return new Response(body, { headers: { 'Content-Type': 'application/wasm' } });
-    }
-
-    // Backwards compatibility with the original single-file manifest.
-    return compressedResponse(m.wasm, signal, attempt);
+    // Stream split gzip pieces directly into DecompressionStream with no giant staging buffer.
+    var parts = (m.wasm.parts && m.wasm.parts.length) ? m.wasm.parts : [m.wasm];
+    var body = concatPartsStream(parts, signal, attempt).pipeThrough(new DecompressionStream('gzip'));
+    return new Response(body, { headers: { 'Content-Type': 'application/wasm' } });
   }
 
   async function retry(operation, signal, retryable) {
@@ -204,7 +235,61 @@
     return /Network error|Failed to read|ERR_|fetch|aborted|stream|stalled|interrupted|HTTP 5\d\d/i.test(msg);
   }
 
+  function isRangeAllocationError(e) {
+    return (e instanceof RangeError) || /Array buffer allocation failed/i.test(String(e && e.message || e));
+  }
+
+  async function retryChunk(operation, signal) {
+    var rangeRetried = false;
+    for (var attempt = 0; ; attempt++) {
+      try { return await operation(attempt); }
+      catch (e) {
+        if (signal && signal.aborted) throw e;
+        if (isRangeAllocationError(e)) {
+          if (rangeRetried) throw e;
+          rangeRetried = true;
+          await new Promise(function (resolve) { setTimeout(resolve, 600); });
+          continue;
+        }
+        if (attempt >= 4) throw e;
+        await new Promise(function (resolve) { setTimeout(resolve, 400 * (attempt + 1)); });
+      }
+    }
+  }
+
+  var wasmDonePromise = null;
+  var wasmFailed = null;
+
+  async function waitForWasmSettled() {
+    if (wasmDonePromise) {
+      await wasmDonePromise;
+      if (wasmFailed) throw wasmFailed;
+      // Allow transient WASM compiler allocations to be reclaimed before chunked data loads.
+      await new Promise(function (resolve) { setTimeout(resolve, 50); });
+    }
+  }
+
+  async function fetchAndVerifyDataChunk(chunk, signal) {
+    return await retryChunk(async function (attempt) {
+      await acquire();
+      try {
+        var opened = await openGzipStream(chunk, signal, attempt);
+        var bytes = await readAllBytes(opened.body, stallMs, chunk.size);
+        if (opened.cachePut) await opened.cachePut;
+        if (window.crypto && crypto.subtle) {
+          var digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+          var hex = Array.from(digest, function (v) {
+            return v.toString(16).padStart(2, '0');
+          }).join('');
+          if (hex !== chunk.sha256) throw new Error('Corrupt asset: ' + chunk.url);
+        }
+        return bytes;
+      } finally { release(); }
+    }, signal);
+  }
+
   async function data(url, expectedSize) {
+    await waitForWasmSettled();
     if (typeof DecompressionStream === 'undefined') return rawData(url, expectedSize);
     var m = await manifest();
     if (m.data.size !== expectedSize) {
@@ -217,21 +302,7 @@
     async function worker() {
       while (index < m.data.chunks.length) {
         var chunk = m.data.chunks[index++];
-        var bytes = await retry(async function (attempt) {
-          await acquire();
-          try {
-            var response = await compressedResponse(chunk, controller.signal, attempt);
-            var bytes = await readAllBytes(response.body, stallMs, chunk.size);
-            if (window.crypto && crypto.subtle) {
-              var digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
-              var hex = Array.from(digest, function (v) {
-                return v.toString(16).padStart(2, '0');
-              }).join('');
-              if (hex !== chunk.sha256) throw new Error('Corrupt asset: ' + chunk.url);
-            }
-            return bytes;
-          } finally { release(); }
-        }, controller.signal);
+        var bytes = await fetchAndVerifyDataChunk(chunk, controller.signal);
         out.set(bytes, chunk.offset);
         loaded += bytes.length;
         report('data', loaded, expectedSize);
@@ -241,6 +312,110 @@
     try { await Promise.all([worker(), worker()]); }
     catch (e) { controller.abort(); throw e; }
     return out.buffer;
+  }
+
+  async function dataChunks(url, expectedSize, onChunk) {
+    await waitForWasmSettled();
+    if (typeof DecompressionStream === 'undefined') return rawDataChunks(url, expectedSize, onChunk);
+    var m = await manifest();
+    if (m.data.size !== expectedSize) {
+      throw new Error('Game files belong to different builds. Reload to update.');
+    }
+    var chunks = m.data.chunks;
+    var windowSize = Math.min(maxJobs, 2);
+    var controller = new AbortController();
+    var nextFetch = 0, nextCommit = 0, loaded = 0;
+    var committing = false;
+    var ready = Object.create(null);
+    var waiters = [];
+
+    function wakeWaiters() {
+      while (waiters.length) waiters.shift()();
+    }
+
+    async function drainReady() {
+      if (committing) return;
+      committing = true;
+      try {
+        while (Object.prototype.hasOwnProperty.call(ready, nextCommit)) {
+          var idx = nextCommit;
+          var bytes = ready[idx];
+          var chunk = chunks[idx];
+          delete ready[idx];
+          await onChunk(bytes, chunk.offset);
+          loaded += bytes.length;
+          report('data', loaded, expectedSize);
+          nextCommit++;
+          wakeWaiters();
+          if ((nextCommit & 3) === 0) {
+            await new Promise(function (resolve) { setTimeout(resolve, 0); });
+          }
+        }
+      } finally {
+        committing = false;
+      }
+    }
+
+    async function worker() {
+      while (!controller.signal.aborted) {
+        while (nextFetch < chunks.length && nextFetch - nextCommit >= windowSize && !controller.signal.aborted) {
+          await new Promise(function (resolve) { waiters.push(resolve); });
+        }
+        if (controller.signal.aborted || nextFetch >= chunks.length) break;
+        var idx = nextFetch++;
+        var bytes = await fetchAndVerifyDataChunk(chunks[idx], controller.signal);
+        if (controller.signal.aborted) break;
+        ready[idx] = bytes;
+        await drainReady();
+      }
+      wakeWaiters();
+    }
+
+    var workers = [];
+    for (var i = 0; i < windowSize; i++) workers.push(worker());
+    try { await Promise.all(workers); }
+    catch (e) {
+      controller.abort();
+      wakeWaiters();
+      throw e;
+    }
+  }
+
+  async function rawDataChunks(url, expectedSize, onChunk) {
+    await acquire();
+    try {
+      var r = await fetch(url, { cache: 'force-cache' });
+      if (!r.ok) throw new Error('Game data HTTP ' + r.status);
+      var reader = r.body.getReader();
+      var CHUNK = 4 * 1024 * 1024;
+      var buf = new Uint8Array(CHUNK);
+      var filled = 0, totalOffset = 0;
+      for (;;) {
+        var next = await reader.read();
+        if (next.done) break;
+        var src = next.value, srcOff = 0;
+        while (srcOff < src.length) {
+          var take = Math.min(CHUNK - filled, src.length - srcOff);
+          buf.set(src.subarray(srcOff, srcOff + take), filled);
+          filled += take;
+          srcOff += take;
+          if (filled === CHUNK) {
+            await onChunk(buf, totalOffset);
+            totalOffset += filled;
+            report('data', totalOffset, expectedSize);
+            buf = new Uint8Array(CHUNK);
+            filled = 0;
+          }
+        }
+      }
+      if (filled > 0) {
+        var tail = buf.slice(0, filled);
+        await onChunk(tail, totalOffset);
+        totalOffset += filled;
+        report('data', totalOffset, expectedSize);
+      }
+      if (totalOffset !== expectedSize) throw new Error('Game data download was interrupted.');
+    } finally { release(); }
   }
 
   async function rawData(url, expectedSize) {
@@ -263,6 +438,78 @@
       if (offset !== expectedSize) throw new Error('Game data download was interrupted.');
       return out.buffer;
     } finally { release(); }
+  }
+
+  // Exact uncompressed offsets for GD 2.209 (build 26002420) so Unlock All can patch
+  // the streaming DecompressionStream output in-place without buffering 123.5 MB in RAM.
+  var STREAM_UNLOCK_PATCH = {
+    sha256: '523d9362955eba27a8ce64ec9b4fda496c8ecc30e6ac9ca1f01cc76c89a5a15a',
+    stubPrefix: new Uint8Array([
+      0x01,0x01,0x7e,0x20,0x00,0x29,0x03,0x20,0x21,0x01,0x41,0xb0,0xfd,0x91,0xa5,0x01,
+      0x28,0x02,0x00,0x04,0x40,0x41,0xb0,0xfd,0x91,0xa5,0x01,0x41,0x00,0x36,0x02,0x00,
+      0x0b,0x20,0x00,0x41,0xc0,0xf7,0x8b,0xa5,0x01,0x28,0x02,0x00,0x20,0x01,0xa7,0x6a,
+      0x29,0x00,0x00,0x37,0x03,0xc0,0x01,0x20,0x00,0x20,0x01,0x42,0x08,0x7c,0x37,0x03,
+      0x20,0x20,0x00,0x42,0x01,0x37,0x03,0x00
+    ]),
+    targets: [
+      { off: 31835350, len: 3388, head: [0x02, 0x10, 0x7e, 0x09, 0x7f, 0x20, 0x00, 0x29] },
+      { off: 79718941, len: 3978, head: [0x02, 0x13, 0x7e, 0x0a, 0x7f, 0x20, 0x00, 0x29] },
+      { off: 96331413, len: 11273, head: [0x02, 0x19, 0x7e, 0x09, 0x7f, 0x20, 0x00, 0x29] }
+    ]
+  };
+
+  function applyStreamUnlockPatch(body, timeoutMs, onProgress, patchSpec) {
+    var reader = body.getReader();
+    var targets = patchSpec.targets;
+    var stubPrefix = patchSpec.stubPrefix;
+    var stubLen = stubPrefix.length;
+    var streamPos = 0;
+    var tIdx = 0;
+    return new ReadableStream({
+      async pull(ctrl) {
+        var next;
+        try { next = await readChunk(reader, timeoutMs); }
+        catch (e) {
+          try { await reader.cancel(e); } catch (_) { }
+          ctrl.error(e);
+          return;
+        }
+        if (next.done) { ctrl.close(); return; }
+        var chunk = next.value;
+        var chunkStart = streamPos;
+        var chunkEnd = chunkStart + chunk.length;
+        while (tIdx < targets.length && targets[tIdx].off + targets[tIdx].len <= chunkStart) {
+          tIdx++;
+        }
+        var out = null;
+        for (var i = tIdx; i < targets.length; i++) {
+          var p = targets[i];
+          if (p.off >= chunkEnd) break;
+          if (!out) out = chunk.slice();
+          var startInChunk = Math.max(0, p.off - chunkStart);
+          var endInChunk = Math.min(chunk.length, p.off + p.len - chunkStart);
+          for (var k = startInChunk; k < endInChunk; k++) {
+            var rel = (chunkStart + k) - p.off;
+            if (rel < p.head.length && chunk[k] !== p.head[rel]) {
+              var mismatch = new Error('Unexpected WASM target prologue at offset ' + (p.off + rel));
+              try { await reader.cancel(mismatch); } catch (_) { }
+              ctrl.error(mismatch);
+              return;
+            }
+            if (rel < stubLen) out[k] = stubPrefix[rel];
+            else if (rel === stubLen) out[k] = 0x0f;
+            else if (rel === p.len - 1) out[k] = 0x0b;
+            else out[k] = 0x01;
+          }
+        }
+        streamPos = chunkEnd;
+        if (onProgress) onProgress(chunk.length);
+        ctrl.enqueue(out || chunk);
+      },
+      cancel: function (reason) {
+        try { return reader.cancel(reason); } catch (_) { }
+      }
+    });
   }
 
   function isUnlockAllActive() {
@@ -417,32 +664,32 @@
   async function wasm(imports, success) {
     var m = await manifest();
     var unlockAll = isUnlockAllActive();
+    var canStreamUnlock = !!(unlockAll && m.wasm && m.wasm.sha256 === STREAM_UNLOCK_PATCH.sha256);
     var result = await retry(async function (attempt) {
       await acquire();
       try {
         var r = await wasmResponse(m, undefined, attempt);
         var loaded = 0;
-        var stream = watchdogStream(r.body, stallMs, function (n) {
+        function onProg(n) {
           loaded += n;
           report('wasm', loaded, m.wasm.size);
-        });
-        var resp = new Response(stream, {
-          headers: { 'Content-Type': 'application/wasm' }
-        });
-        var out;
-        if (unlockAll) {
-          var buf = await resp.arrayBuffer();
-          var bytes = new Uint8Array(buf);
-          try {
-            patchWasmUnlockAll(bytes);
-          } catch (e) {
-            console.warn('[gd] unlock-all WASM patch skipped:', e);
-          }
-          out = await WebAssembly.instantiate(bytes, imports);
-        } else {
-          out = await WebAssembly.instantiateStreaming(resp, imports);
         }
-        return out;
+        var stream = canStreamUnlock
+          ? applyStreamUnlockPatch(r.body, stallMs, onProg, STREAM_UNLOCK_PATCH)
+          : watchdogStream(r.body, stallMs, onProg);
+        if (!unlockAll || canStreamUnlock) {
+          var resp = new Response(stream, {
+            headers: { 'Content-Type': 'application/wasm' }
+          });
+          return await WebAssembly.instantiateStreaming(resp, imports);
+        }
+        var bytes = await readAllBytes(stream, stallMs, m.wasm.size);
+        try {
+          patchWasmUnlockAll(bytes);
+        } catch (e) {
+          console.warn('[gd] unlock-all WASM patch skipped:', e);
+        }
+        return await WebAssembly.instantiate(bytes, imports);
       } finally {
         release();
       }
@@ -476,11 +723,16 @@
       }
       await acquire();
       try {
-        var response = typeof DecompressionStream === 'undefined'
-          ? await fetch('gd_web.js?v=' + version(), { cache: 'force-cache' })
-          : await compressedResponse(m.loader);
-        if (!response.ok) throw new Error('Game script HTTP ' + response.status);
-        var bytes = await readAllBytes(response.body, stallMs);
+        var bytes;
+        if (typeof DecompressionStream === 'undefined') {
+          var response = await fetch('gd_web.js?v=' + version(), { cache: 'force-cache' });
+          if (!response.ok) throw new Error('Game script HTTP ' + response.status);
+          bytes = await readAllBytes(response.body, stallMs, m.loader && m.loader.size);
+        } else {
+          var opened = await openGzipStream(m.loader);
+          bytes = await readAllBytes(opened.body, stallMs, m.loader && m.loader.size);
+          if (opened.cachePut) await opened.cachePut;
+        }
         return new TextDecoder('utf-8').decode(bytes);
       } finally {
         release();
@@ -501,8 +753,21 @@
       });
     },
 
+    loadDataChunks: function (url, size, onChunk) {
+      return dataChunks(url, size, onChunk).catch(function (e) {
+        fail(e);
+        throw e;
+      });
+    },
+
     instantiateWasm: function (imports, success) {
-      wasm(imports, success).catch(fail);
+      var resolveGate;
+      wasmFailed = null;
+      wasmDonePromise = new Promise(function (resolve) { resolveGate = resolve; });
+      wasm(imports, success).then(
+        function () { resolveGate(); },
+        function (e) { wasmFailed = e; resolveGate(); fail(e); }
+      );
       return {};
     },
 
